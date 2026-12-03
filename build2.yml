@@ -1,0 +1,407 @@
+name: Build JARVIS APK v2
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          mkdir -p Jarvis/$(dirname app/build.gradle.kts)
+          cat > Jarvis/app/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.jarvis.app"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.jarvis.app"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/AndroidManifest.xml)
+          cat > Jarvis/app/src/main/AndroidManifest.xml <<'JARVIS_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.SET_ALARM"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <queries>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.speech.RecognitionService"/></intent>
+              </queries>
+              <application android:label="JARVIS" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".JarvisService" android:exported="false" android:foregroundServiceType="microphone"/>
+              </application>
+          </manifest>
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/Brain.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/Brain.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.provider.AlarmClock
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+
+          object Jarvis {
+              var lang = "tr-TR"
+              val logs = ArrayList<Pair<String, String>>()
+              var listener: ((String, String) -> Unit)? = null
+              var running = false
+              fun post(who: String, text: String) {
+                  logs.add(who to text)
+                  android.os.Handler(android.os.Looper.getMainLooper()).post { listener?.invoke(who, text) }
+              }
+              fun key(c: Context) = c.getSharedPreferences("j", 0).getString("key", "") ?: ""
+              fun saveKey(c: Context, k: String) = c.getSharedPreferences("j", 0).edit().putString("key", k.trim()).apply()
+          }
+
+          object Brain {
+              private val SYSTEM = """
+          Sen J.A.R.V.I.S.'sin: Tony Stark'ın zeki, nazik, ince kuru mizahlı yapay zeka asistanısın. Kullanıcıya "efendim" de.
+          Kullanıcı hangi dilde konuşuyorsa AYNI dilde cevap ver (Türkçe, Azerice, İngilizce, Almanca, Arapça vb.).
+          Cevapların sesli okunacak: kısa (1-3 cümle), doğal, markdown ve emoji yok.
+          Cevabın EN BAŞINA dilini [[BCP47]] olarak yaz, örnek: [[tr-TR]] Tabii efendim.
+          Telefonda işlem yapman gerekirse cevabın sonuna, her biri ayrı satırda şu komutlardan ekle:
+          [[ACT:open_app|Uygulama adı]]  (telefondaki herhangi bir uygulama: YouTube, WhatsApp, Kamera, Ayarlar...)
+          [[ACT:youtube|arama metni]]  (YouTube'da arama/video aç)
+          [[ACT:web|arama metni veya https adresi]]
+          [[ACT:dial|telefon numarası]]
+          [[ACT:maps|yer adı]]
+          [[ACT:timer|saniye]]
+          [[ACT:alarm|SS:DD]]
+          İşlem yapmayacaksan komut ekleme. Bilmediğin şeyi uydurma.
+          """.trimIndent()
+              private val history = ArrayList<Pair<String, String>>()
+
+              fun ask(key: String, text: String): String {
+                  history.add("user" to text)
+                  while (history.size > 12) history.removeAt(0)
+                  while (history.isNotEmpty() && history[0].first != "user") history.removeAt(0)
+                  val contents = JSONArray()
+                  history.forEach {
+                      contents.put(JSONObject().put("role", if (it.first == "user") "user" else "model")
+                          .put("parts", JSONArray().put(JSONObject().put("text", it.second))))
+                  }
+                  val body = JSONObject()
+                      .put("system_instruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM))))
+                      .put("contents", contents)
+                      .put("generationConfig", JSONObject().put("maxOutputTokens", 1200))
+                  var last = 0
+                  for (m in listOf("gemini-3.8-flash", "gemini-flash-latest", "gemini-3.5-flash-lite")) {
+                      try {
+                          val c = URL("https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent").openConnection() as HttpURLConnection
+                          c.requestMethod = "POST"; c.connectTimeout = 15000; c.readTimeout = 40000; c.doOutput = true
+                          c.setRequestProperty("x-goog-api-key", key)
+                          c.setRequestProperty("content-type", "application/json")
+                          c.outputStream.use { it.write(body.toString().toByteArray()) }
+                          val code = c.responseCode
+                          val s = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                          last = code
+                          if (code in 200..299) {
+                              val parts = JSONObject(s).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
+                              val sb = StringBuilder()
+                              for (i in 0 until parts.length()) {
+                                  val p = parts.getJSONObject(i)
+                                  if (!p.optBoolean("thought") && p.has("text")) sb.append(p.getString("text"))
+                              }
+                              val t = sb.toString().trim()
+                              if (t.isNotEmpty()) { history.add("assistant" to t); return t }
+                          }
+                      } catch (e: Exception) { last = -1 }
+                  }
+                  history.removeAt(history.size - 1)
+                  return if (last == 429) "[[tr-TR]] Efendim, ücretsiz kullanım sınırına ulaştık. Biraz sonra tekrar deneyin."
+                  else "[[tr-TR]] Efendim, bağlantı hatası aldım. API anahtarınızı kontrol eder misiniz?"
+              }
+
+              fun act(c: Context, type: String, arg: String) {
+                  val pm = c.packageManager
+                  val i: Intent? = try {
+                      when (type) {
+                          "open_app" -> {
+                              val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+                              val a = apps.firstOrNull { it.loadLabel(pm).toString().equals(arg, true) }
+                                  ?: apps.firstOrNull { it.loadLabel(pm).toString().contains(arg, true) }
+                              a?.let { pm.getLaunchIntentForPackage(it.activityInfo.packageName) }
+                          }
+                          "youtube" -> Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com/results?search_query=" + Uri.encode(arg)))
+                          "web" -> Intent(Intent.ACTION_VIEW, Uri.parse(if (arg.startsWith("http")) arg else "https://www.google.com/search?q=" + Uri.encode(arg)))
+                          "dial" -> Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + arg))
+                          "maps" -> Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(arg)))
+                          "timer" -> Intent(AlarmClock.ACTION_SET_TIMER).putExtra(AlarmClock.EXTRA_LENGTH, arg.trim().toInt()).putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                          "alarm" -> {
+                              val p = arg.split(":")
+                              Intent(AlarmClock.ACTION_SET_ALARM).putExtra(AlarmClock.EXTRA_HOUR, p[0].trim().toInt()).putExtra(AlarmClock.EXTRA_MINUTES, p[1].trim().toInt()).putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                          }
+                          else -> null
+                      }
+                  } catch (e: Exception) { null }
+                  i?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  try { if (i != null) c.startActivity(i) } catch (e: Exception) { }
+              }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/JarvisService.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/JarvisService.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.*
+          import android.speech.*
+          import android.speech.tts.TextToSpeech
+          import android.speech.tts.UtteranceProgressListener
+          import java.util.Locale
+
+          class JarvisService : Service() {
+              private var sr: SpeechRecognizer? = null
+              private var tts: TextToSpeech? = null
+              private val h = Handler(Looper.getMainLooper())
+              private var speaking = false
+              private var busy = false
+              private var awakeUntil = 0L
+              private val wake = Regex("(jarvis|jarvıs|carvis|cervis|çarvis|jarves|jervis)")
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("j", "Jarvis", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, "j").setContentTitle("J.A.R.V.I.S. dinliyor")
+                      .setContentText("\"Jarvis\" demeniz yeterli efendim").setSmallIcon(android.R.drawable.ic_btn_speak_now).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) else startForeground(1, n)
+                  Jarvis.running = true
+                  tts = TextToSpeech(this) {
+                      tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                          override fun onStart(id: String?) {}
+                          override fun onError(id: String?) { speaking = false; h.post { listen() } }
+                          override fun onDone(id: String?) { speaking = false; h.post { listen() } }
+                      })
+                      h.post { listen() }
+                  }
+              }
+
+              override fun onStartCommand(i: Intent?, f: Int, s: Int): Int = START_STICKY
+
+              override fun onDestroy() {
+                  Jarvis.running = false
+                  sr?.destroy(); tts?.shutdown(); super.onDestroy()
+              }
+
+              private fun listen() {
+                  if (speaking || busy || !Jarvis.running) return
+                  if (sr == null) {
+                      sr = SpeechRecognizer.createSpeechRecognizer(this)
+                      sr!!.setRecognitionListener(object : RecognitionListener {
+                          override fun onReadyForSpeech(p: Bundle?) {}
+                          override fun onBeginningOfSpeech() {}
+                          override fun onRmsChanged(v: Float) {}
+                          override fun onBufferReceived(b: ByteArray?) {}
+                          override fun onEndOfSpeech() {}
+                          override fun onPartialResults(p: Bundle?) {}
+                          override fun onEvent(t: Int, p: Bundle?) {}
+                          override fun onError(e: Int) { h.postDelayed({ listen() }, 600) }
+                          override fun onResults(r: Bundle?) {
+                              val t = r?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
+                              if (t.isNullOrBlank()) listen() else handle(t)
+                          }
+                      })
+                  }
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Jarvis.lang)
+                  try { sr!!.startListening(i) } catch (e: Exception) { h.postDelayed({ listen() }, 1000) }
+              }
+
+              private fun handle(text: String) {
+                  val t = text.trim()
+                  val m = wake.find(t.lowercase())
+                  val awake = System.currentTimeMillis() < awakeUntil
+                  if (m == null && !awake) { listen(); return }
+                  val cmd = (if (m != null) t.substring(m.range.last + 1) else t).trim(' ', ',', '.', '!')
+                  if (cmd.isEmpty()) { awakeUntil = System.currentTimeMillis() + 10000; say("Efendim?", Jarvis.lang); return }
+                  Jarvis.post("Siz", cmd)
+                  busy = true
+                  Thread {
+                      val reply = try { Brain.ask(Jarvis.key(this), cmd) } catch (e: Exception) { "[[tr-TR]] Bağlantı sorunu yaşıyorum efendim." }
+                      h.post { finish(reply) }
+                  }.start()
+              }
+
+              private fun finish(reply: String) {
+                  val lang = Regex("^\\s*\\[\\[([A-Za-z-]+)\\]\\]").find(reply)?.groupValues?.get(1) ?: Jarvis.lang
+                  val acts = Regex("\\[\\[ACT:(\\w+)\\|([^\\]]*)\\]\\]").findAll(reply).toList()
+                  val spoken = reply.replace(Regex("^\\s*\\[\\[[A-Za-z-]+\\]\\]"), "").replace(Regex("\\[\\[ACT:[^\\]]*\\]\\]"), "").trim()
+                  busy = false
+                  awakeUntil = System.currentTimeMillis() + 12000
+                  Jarvis.post("Jarvis", spoken)
+                  acts.forEach { Brain.act(this, it.groupValues[1], it.groupValues[2]) }
+                  say(spoken, lang)
+              }
+
+              private fun say(text: String, lang: String) {
+                  speaking = true
+                  sr?.cancel()
+                  tts?.language = Locale.forLanguageTag(lang)
+                  tts?.setPitch(0.85f)
+                  tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u")
+              }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname app/src/main/java/com/jarvis/app/MainActivity.kt)
+          cat > Jarvis/app/src/main/java/com/jarvis/app/MainActivity.kt <<'JARVIS_EOF'
+          package com.jarvis.app
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+              private lateinit var logView: TextView
+              private lateinit var scroll: ScrollView
+              private lateinit var status: TextView
+              private lateinit var startBtn: Button
+              private val langs = arrayOf("tr-TR", "en-US", "az-AZ", "de-DE", "fr-FR", "es-ES", "ru-RU", "ar-SA")
+
+              private fun btn(t: String, a: () -> Unit) = Button(this).apply {
+                  text = t; setOnClickListener { a() }
+                  layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.parseColor("#030b14")); setPadding(32, 64, 32, 32) }
+                  root.addView(TextView(this).apply { text = "J.A.R.V.I.S."; textSize = 26f; setTextColor(Color.parseColor("#19c8ff")); gravity = Gravity.CENTER; letterSpacing = 0.3f })
+                  status = TextView(this).apply { textSize = 13f; setTextColor(Color.parseColor("#5b8da3")); gravity = Gravity.CENTER; setPadding(0, 8, 0, 16) }
+                  root.addView(status)
+                  logView = TextView(this).apply { textSize = 15f; setTextColor(Color.parseColor("#bfefff")) }
+                  scroll = ScrollView(this).apply { addView(logView); layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
+                  root.addView(scroll)
+                  val row = LinearLayout(this)
+                  startBtn = btn("Başlat") { toggle() }
+                  row.addView(startBtn)
+                  row.addView(btn("Dil") { cycleLang() })
+                  row.addView(btn("API") { askKey() })
+                  root.addView(row)
+                  setContentView(root)
+                  Jarvis.logs.forEach { add(it.first, it.second) }
+                  Jarvis.listener = { w, t -> add(w, t) }
+                  refresh()
+                  val need = ArrayList<String>()
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO)
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.POST_NOTIFICATIONS)
+                  if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1)
+                  if (Jarvis.key(this).isEmpty()) askKey()
+              }
+
+              private fun add(w: String, t: String) { logView.append(w + ": " + t + "\n\n"); scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) } }
+
+              private fun refresh() {
+                  startBtn.text = if (Jarvis.running) "Durdur" else "Başlat"
+                  status.text = (if (Jarvis.running) "Dinliyor: \"Jarvis\" deyin" else "Kapalı") + "  |  Dil: " + Locale.forLanguageTag(Jarvis.lang).displayLanguage
+              }
+
+              private fun toggle() {
+                  val s = Intent(this, JarvisService::class.java)
+                  if (Jarvis.running) { stopService(s); Jarvis.running = false }
+                  else {
+                      if (Jarvis.key(this).isEmpty()) { askKey(); return }
+                      if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1); return }
+                      if (!Settings.canDrawOverlays(this)) {
+                          Toast.makeText(this, "Uygulamaları arka plandan açabilmem için 'Diğer uygulamaların üzerinde göster' iznini verin", Toast.LENGTH_LONG).show()
+                          startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                      }
+                      startForegroundService(s)
+                      Jarvis.running = true
+                  }
+                  refresh()
+              }
+
+              private fun cycleLang() {
+                  Jarvis.lang = langs[(langs.indexOf(Jarvis.lang) + 1) % langs.size]
+                  refresh()
+              }
+
+              private fun askKey() {
+                  val e = EditText(this).apply { hint = "AIza..."; setText(Jarvis.key(this@MainActivity)) }
+                  AlertDialog.Builder(this).setTitle("Gemini API anahtarı").setView(e)
+                      .setPositiveButton("Kaydet") { _, _ -> Jarvis.saveKey(this, e.text.toString()) }.show()
+              }
+
+              override fun onResume() { super.onResume(); refresh() }
+              override fun onDestroy() { Jarvis.listener = null; super.onDestroy() }
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname build.gradle.kts)
+          cat > Jarvis/build.gradle.kts <<'JARVIS_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname gradle.properties)
+          cat > Jarvis/gradle.properties <<'JARVIS_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.nonTransitiveRClass=true
+          JARVIS_EOF
+          mkdir -p Jarvis/$(dirname settings.gradle.kts)
+          cat > Jarvis/settings.gradle.kts <<'JARVIS_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "Jarvis"
+          include(":app")
+          JARVIS_EOF
+      - name: Build APK
+        working-directory: Jarvis
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JARVIS-APK-v2
+          path: Jarvis/app/build/outputs/apk/debug/app-debug.apk
